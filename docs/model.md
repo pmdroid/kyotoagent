@@ -60,8 +60,10 @@ The selected server saves the credentials and uses that provider for new turns.
 For OpenCode, choose your workspace in the browser. Go uses your subscription;
 Zen uses pay-as-you-go credits. Kyoto stores their workspace-scoped credentials
 separately, refreshes them automatically, and leaves existing API-key providers
-unchanged. Choose a model from Kyoto's model picker after signing in. The picker
-loads OpenCode's live model lists, model metadata, and workspace configuration.
+unchanged. Choose a model from Kyoto's model picker after signing in. The server
+combines OpenCode's live model lists, model metadata, and workspace configuration.
+It caches each provider's results in memory for 60 seconds. Switching workspaces
+or changing credentials triggers a fresh lookup the next time you open the picker.
 Kyoto routes coding models through Chat Completions, Responses, Anthropic
 Messages, or Gemini according to their advertised API.
 

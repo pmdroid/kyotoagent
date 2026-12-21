@@ -3,6 +3,8 @@ use super::*;
 #[cfg(test)]
 mod tests;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
+use std::time::Instant;
 use tokio::sync::Mutex as AsyncMutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,7 +26,41 @@ pub(super) struct Model {
     pub body: Value,
 }
 
-type ModelCache = Arc<AsyncMutex<Option<(std::time::Instant, Vec<Model>)>>>;
+const MODEL_TTL: Duration = Duration::from_secs(60);
+
+#[derive(PartialEq)]
+struct ModelScope {
+    provider: String,
+    base: String,
+    console: String,
+    metadata: String,
+    org_id: String,
+    token_digest: Vec<u8>,
+}
+
+struct CachedModels {
+    scope: ModelScope,
+    loaded: Instant,
+    models: Vec<Model>,
+}
+
+type ModelCache = Arc<AsyncMutex<Option<CachedModels>>>;
+
+// The picker creates new clients on every open. Share discovery by credential
+// file, holding only that file's async lock across the network requests.
+fn model_cache(path: &Path) -> ModelCache {
+    static CACHES: LazyLock<Mutex<BTreeMap<PathBuf, ModelCache>>> = LazyLock::new(Mutex::default);
+    let mut caches = CACHES.lock().unwrap();
+    caches.retain(|_, entry| {
+        Arc::strong_count(entry) > 1
+            || entry.try_lock().is_ok_and(|cache| {
+                cache
+                    .as_ref()
+                    .is_some_and(|c| c.loaded.elapsed() < MODEL_TTL)
+            })
+    });
+    caches.entry(path.to_owned()).or_default().clone()
+}
 
 #[derive(Clone)]
 pub(super) struct Client {
@@ -34,7 +70,6 @@ pub(super) struct Client {
     base: String,
     provider: String,
     metadata: String,
-    models: ModelCache,
     session: String,
 }
 
@@ -71,7 +106,6 @@ impl Client {
             }
             .into(),
             metadata: "https://models.opencode.ai/api.json".into(),
-            models: Arc::new(AsyncMutex::new(None)),
             session: format!("kyoto-{}-{}", std::process::id(), crate::events::now()),
         }))
     }
@@ -145,13 +179,48 @@ impl Client {
     }
 
     async fn models(&self) -> Result<Vec<Model>, ChatError> {
-        let mut cache = self.models.lock().await;
-        if let Some((_, models)) = cache
+        let entry = model_cache(&self.path);
+        let mut cache = entry.lock().await;
+        let tokens = self
+            .auth
+            .access(&self.path, None)
+            .await
+            .map_err(need_login)?;
+        let scope = ModelScope {
+            provider: self.provider.clone(),
+            base: self.base.clone(),
+            console: self.auth.console.clone(),
+            metadata: self.metadata.clone(),
+            org_id: tokens.org_id.clone(),
+            token_digest: ring::digest::digest(
+                &ring::digest::SHA256,
+                tokens.access_token.as_bytes(),
+            )
             .as_ref()
-            .filter(|(time, _)| time.elapsed() < Duration::from_secs(60))
+            .to_vec(),
+        };
+        if let Some(cached) = cache
+            .as_ref()
+            .filter(|c| c.scope == scope && c.loaded.elapsed() < MODEL_TTL)
         {
-            return Ok(models.clone());
+            return Ok(cached.models.clone());
         }
+        *cache = None;
+        let models = self.fetch_models().await?;
+        // A 401 refresh or another login can replace the credentials mid-fetch.
+        if auth::opencode::load(&self.path).is_ok_and(|current| {
+            current.org_id == tokens.org_id && current.access_token == tokens.access_token
+        }) {
+            *cache = Some(CachedModels {
+                scope,
+                loaded: Instant::now(),
+                models: models.clone(),
+            });
+        }
+        Ok(models)
+    }
+
+    async fn fetch_models(&self) -> Result<Vec<Model>, ChatError> {
         let remote_url = format!("{}/api/v2/config", self.auth.console);
         let ids_url = format!("{}/v1/models", self.base);
         let remote = self.json(&remote_url);
@@ -172,9 +241,7 @@ impl Client {
             serde_json::from_str::<Value>(&text).map_err(ChatError::Decode)
         };
         let (remote, ids, metadata) = tokio::join!(remote, ids, metadata);
-        let models = discover(&self.provider, &self.base, &ids?, &metadata?, &remote?)?;
-        *cache = Some((std::time::Instant::now(), models.clone()));
-        Ok(models)
+        discover(&self.provider, &self.base, &ids?, &metadata?, &remote?)
     }
 
     pub async fn catalog(&self) -> Result<Vec<ModelRow>, ChatError> {

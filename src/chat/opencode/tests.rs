@@ -93,6 +93,88 @@ async fn config() -> Json<Value> {
 async fn meta() -> Json<Value> {
     Json(metadata())
 }
+
+#[tokio::test]
+async fn picker_shares_discovery_across_clients_until_expiry_or_login_change() {
+    let requests = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
+    let counts = requests.clone();
+    let router = Router::new().fallback(get(move |OriginalUri(uri): OriginalUri| async move {
+        let mut counts = counts.lock().unwrap();
+        let count = counts.entry(uri.path().to_owned()).or_default();
+        *count += 1;
+        Json(match uri.path() {
+            "/api/v2/config" => remote(),
+            "/metadata" => metadata(),
+            "/go/v1/models" if *count == 1 => json!({"data":[]}),
+            "/go/v1/models" | "/zen/v1/models" => ids(),
+            _ => panic!("unexpected request: {uri}"),
+        })
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let root = std::env::temp_dir().join(format!(
+        "opencode-picker-{}-{}",
+        std::process::id(),
+        crate::events::now()
+    ));
+    let mut tokens = auth::opencode::OpenCodeTokens {
+        access_token: "first".into(),
+        refresh_token: "refresh".into(),
+        expires_at: "2099-01-01T00:00:00.000Z".into(),
+        org_id: "workspace".into(),
+    };
+    let go = auth::opencode::token_path(&root, "opencode-go");
+    auth::opencode::write(&go, &tokens).unwrap();
+    auth::opencode::write(&auth::opencode::token_path(&root, "opencode-zen"), &tokens).unwrap();
+    let client = |plan: &str| {
+        let config = Config::from_toml(&format!("provider='opencode-{plan}'\n[providers.opencode-{plan}]\nkind='opencode-{plan}'\nbase_url='{base}/{plan}'\nmodel='chat'\n")).unwrap();
+        let mut client = ChatClient::in_root(&config, Some(&root)).unwrap();
+        let native = client.native.as_mut().unwrap();
+        native.auth = auth::OpenCodeAuth::at(&base);
+        native.metadata = format!("{base}/metadata");
+        client
+    };
+
+    // A failed discovery must not poison subsequent picker opens.
+    assert!(matches!(
+        client("go").catalog().await,
+        Err(ChatError::NoChoice)
+    ));
+    let first = client("go");
+    let second = client("go");
+    let (a, b) = tokio::join!(first.catalog(), second.catalog());
+    let rows = a.unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(b.unwrap(), rows);
+    assert_eq!(client("go").catalog().await.unwrap(), rows);
+    for path in ["/go/v1/models", "/metadata", "/api/v2/config"] {
+        assert_eq!(requests.lock().unwrap()[path], 2, "{path}");
+    }
+    for _ in 0..2 {
+        let zen = client("zen").catalog().await.unwrap();
+        assert_eq!(zen.len(), 1);
+        assert_eq!(zen[0].id, "old-grok");
+    }
+    assert_eq!(requests.lock().unwrap()["/zen/v1/models"], 1);
+
+    model_cache(&go).lock().await.as_mut().unwrap().loaded -= MODEL_TTL;
+    assert_eq!(client("go").catalog().await.unwrap(), rows);
+    assert_eq!(requests.lock().unwrap()["/go/v1/models"], 3);
+    tokens.org_id = "other".into();
+    auth::opencode::write(&go, &tokens).unwrap();
+    assert_eq!(client("go").catalog().await.unwrap(), rows);
+    assert_eq!(requests.lock().unwrap()["/go/v1/models"], 4);
+    tokens.access_token = "second".into();
+    auth::opencode::write(&go, &tokens).unwrap();
+    assert_eq!(client("go").catalog().await.unwrap(), rows);
+    assert_eq!(requests.lock().unwrap()["/go/v1/models"], 5);
+    std::fs::remove_file(&go).unwrap();
+    assert!(matches!(first.catalog().await, Err(ChatError::NeedLogin)));
+    task.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 async fn inference(
     State(state): State<Arc<Captures>>,
     OriginalUri(uri): OriginalUri,
