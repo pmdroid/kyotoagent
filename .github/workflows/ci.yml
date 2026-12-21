@@ -11,7 +11,8 @@ env:
 
 jobs:
   rust:
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04 denies Bubblewrap's UID map setup with this AppArmor profile.
+    runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
