@@ -118,7 +118,7 @@ mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 resvg = { version = "0.47", default-features = false, features = ["text", "system-fonts"] }
 pdf_oxide = { version = "0.3.78", default-features = false, features = ["rendering"] }
 base64 = "0.22"
-jsonwebtoken = { version = "9", default-features = false }
+jsonwebtoken = { version = "10", default-features = false }
 ring = "0.17"
 qrcode = { version = "0.14", default-features = false }
 pulldown-cmark = { version = "0.13.4", default-features = false }
